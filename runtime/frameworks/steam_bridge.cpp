@@ -309,8 +309,8 @@ void wrap_input_interface(void* in, const char* version) {
 
 struct WrappedClient {
     void* obj = nullptr;
-    void* vtable[40] = {};
-    void* orig[40] = {};
+    void* vtable[64] = {};
+    void* orig[64] = {};
 };
 std::mutex g_client_wrap_mtx;
 std::vector<std::unique_ptr<WrappedClient>> g_wrapped_clients;
@@ -343,19 +343,27 @@ void wrap_client_vtable(void* client, const char* version) {
     }
     void** vt = *static_cast<void***>(client);
     if (!vt) return;
-    // ISteamClient017+ all have GetISteamGenericInterface at slot 12; ISteamClient018+ have GetISteamInput at slot 34.
+    // ISteamClient017+ all have GetISteamGenericInterface at slot 12; the ISteamInput accessor sits near the end
+    // of the interface. Copy the client's *whole* real vtable, never a guessed prefix: a partial copy leaves every
+    // slot past the count NULL, and the first call a game makes through one jumps to address 0 (PC = 0). Len's
+    // Island's SteamAPI_ISteamClient_GetISteamRemotePlay is `ldr x8,[x0]; ldr x4,[x8,#0x130]; br x4` -> slot 38,
+    // and the old count (38 for SteamClient020+, i.e. slots 0..37) left slot 38 NULL, so the game died on startup.
     const int ver_num = (version && std::strncmp(version, "SteamClient", 11) == 0) ? std::atoi(version + 11) : 0;
     if (ver_num < 17) return;
-    const int nslots = ver_num >= 20 ? 38 : (ver_num >= 18 ? 37 : 34);
+    constexpr int kClientVtableSlots = 64;  // >= any ISteamClient version's method count (023 is the newest)
     auto w = std::make_unique<WrappedClient>();
     w->obj = client;
-    for (int i = 0; i < nslots; ++i) {
+    for (int i = 0; i < kClientVtableSlots; ++i) {
         w->vtable[i] = vt[i];
         w->orig[i] = vt[i];
     }
     w->vtable[12] = reinterpret_cast<void*>(&client_get_interface_thunk<12>);
     if (ver_num >= 18) {
+        // GetISteamInput: slot 34 in the 1.64 header, slot 36 in the SteamClient021 the Android client hands out.
+        // Intercept both — each slot is an ISteamX(user, pipe, version) accessor in every layout, so the thunk's
+        // ABI matches at either index.
         w->vtable[34] = reinterpret_cast<void*>(&client_get_interface_thunk<34>);
+        w->vtable[36] = reinterpret_cast<void*>(&client_get_interface_thunk<36>);
     }
     *reinterpret_cast<void***>(client) = w->vtable;
     g_wrapped_clients.push_back(std::move(w));
